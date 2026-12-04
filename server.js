@@ -9,7 +9,7 @@ const path = require('node:path');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
-const BOT_TOKEN = process.env.BOT_TOKEN || '';
+const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
 const WEBAPP_URL = process.env.WEBAPP_URL || `http://localhost:${PORT}`;
 const BOT_USERNAME = (process.env.BOT_USERNAME || '').replace(/^@/, '');
 const DEV_LOGIN = process.env.ALLOW_DEV_LOGIN === 'true' && process.env.NODE_ENV !== 'production';
@@ -29,32 +29,35 @@ function saveStore() {
   fs.renameSync(tmp, STORE_PATH);
 }
 function id() { return crypto.randomBytes(4).toString('hex').toUpperCase(); }
-function playerFromInitData(initData) {
-  if (!BOT_TOKEN || !initData) return null;
+function verifyTelegramLogin(initData) {
+  if (!BOT_TOKEN) return { reason: 'TOKEN_MISSING' };
+  if (!initData) return { reason: 'HEADER_MISSING' };
   const params = new URLSearchParams(initData);
-  const receivedHash = params.get('hash');
-  if (!receivedHash) return null;
+  const receivedHash = params.get('hash') || '';
+  if (!/^[a-f0-9]{64}$/i.test(receivedHash)) return { reason: 'HASH_FORMAT' };
   params.delete('hash');
-  const authDate = Number(params.get('auth_date'));
-  if (!authDate || Math.abs(Date.now() / 1000 - authDate) > 86400) return null;
-  const checkString = [...params.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join('\n');
+  params.sort();
+  const checkString = [...params.entries()].map(([key, value]) => key + '=' + value).join('\n');
   const secret = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest();
-  const hash = crypto.createHmac('sha256', secret).update(checkString).digest('hex');
-  if (!crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(receivedHash, 'hex'))) return null;
+  const hash = crypto.createHmac('sha256', secret).update(checkString).digest();
+  if (!crypto.timingSafeEqual(hash, Buffer.from(receivedHash, 'hex'))) return { reason: 'SIGNATURE_MISMATCH' };
+  const authDate = Number(params.get('auth_date'));
+  if (!Number.isSafeInteger(authDate) || Math.abs(Date.now()/1000 - authDate) > 86400) return { reason: 'SESSION_DATE' };
   try {
     const user = JSON.parse(params.get('user') || '{}');
-    if (!user.id) return null;
-    return { id: String(user.id), name: [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || 'Игрок', username: user.username || '' };
-  } catch { return null; }
+    if (!Number.isSafeInteger(user.id) || user.id <= 0) return { reason: 'USER_MISSING' };
+    return { player: { id: String(user.id), name: [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || 'Игрок', username: user.username || '' } };
+  } catch { return { reason: 'USER_FORMAT' }; }
 }
 function auth(req, res, next) {
-  const player = playerFromInitData(req.get('x-telegram-init-data'));
+  const { player, reason } = verifyTelegramLogin(req.get('x-telegram-init-data'));
   if (player) { req.player = player; return next(); }
   if (DEV_LOGIN) {
     const name = String(req.get('x-dev-name') || 'Игрок').slice(0, 40);
     req.player = { id: String(req.get('x-dev-id') || 'local-player'), name, username: '' };
     return next();
   }
+  if (req.path === '/api/me') console.warn('[telegram-auth]', reason);
   return res.status(401).json({ error: 'Откройте игру через Telegram-бота.' });
 }
 function chessFor(game) {
@@ -265,7 +268,7 @@ if (BOT_TOKEN) {
   });
   bot.command('help', ctx => ctx.reply('Команды: /start — открыть шахматы; /start КОД — присоединиться к партии.'));
   bot.catch(err => console.error('Bot error:', err.message));
-  bot.start();
+  bot.start({ onStart: info => console.log('[telegram-auth] bot @' + info.username) });
   console.log('Telegram bot polling started');
 } else console.log('BOT_TOKEN is empty: web app runs without bot polling.');
 
